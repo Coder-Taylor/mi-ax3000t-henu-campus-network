@@ -1,0 +1,131 @@
+#!/bin/sh /etc/rc.common
+# ==========================================================
+#  开机记录器 v1.0
+#
+#  目的：定位"偶发整机重启"的原因。
+#
+#  背景（2026-11-22 / 2026-11-30 两次非定时重启）：
+#    两次都不是定时任务（任务是周一/周四 4:00）、都不是手动 reboot、
+#    pstore 里也没有内核崩溃栈。无法区分：
+#      ① 断电
+#      ② 硬件看门狗复位（mtk-wdt 31 秒超时，系统卡死被强制拉电）
+#      ③ 有人手动重启
+#
+#  区分原理：正常关机流程会调用 stop()，异常掉电不会。
+#    开机时：标记文件存在 -> 上次没有走正常关机 = 异常
+#            标记文件不存在 -> 上次正常关机
+#
+#  用法：
+#    查看 /overlay/boots.log
+#
+#  日志格式：
+#    2026-11-30 16:21:15  BOOT  last=ABNORMAL  gap=8d17h  pstore=0  kernel=6.6.122
+#                        ^开机时刻   ^上次关机类型  ^距上条记录  ^崩溃栈数
+#
+#  last 的取值：
+#    CLEAN     —— 上次走了正常关机流程（reboot / poweroff / 定时重启）
+#    ABNORMAL  —— 上次没走完关机流程。再看上一条有没有 SHUTDOWN 行：
+#                  有 SHUTDOWN  -> 关机过程中卡死
+#                  无 SHUTDOWN  -> 突然断开（断电 / 看门狗强拉电）
+#
+#  ⚠️ 改动本文件后必须真实重启验证（见 CLAUDE.md 硬规则 4）。
+# ==========================================================
+
+#  START=99  保证在其它服务之后记录
+#  STOP=1    必须显式设置！rc.common 只在 "$STOP" 非空时才创建 K 链接，
+#            没有 K 链接 -> 关机时不会调用 stop() -> 标记文件删不掉
+#            -> 每次正常重启也被误判成 ABNORMAL。
+#            2026-11-30 首次部署就踩了这个坑（真实重启验证才发现）。
+START=99
+STOP=1
+
+LOGFILE=/overlay/boots.log
+MARKER=/overlay/.boot_marker
+MAXLOG=50000
+
+start() {
+	NOW=$(date "+%Y-%m-%d %H:%M:%S")
+	NOW_EPOCH=$(date +%s)
+
+	# --- 判断上次是否正常关机 ---
+	if [ -f "$MARKER" ]; then
+		LAST="ABNORMAL"
+		# 看有没有 SHUTDOWN 行：有=关机卡死，无=突然断电/看门狗
+		if tail -3 "$LOGFILE" 2>/dev/null | grep -q "SHUTDOWN"; then
+			LAST="ABNORMAL(shutdown-stuck)"
+		fi
+		PREV=$(cat "$MARKER" 2>/dev/null | awk '{print $1" "$2}')
+		PREV_EPOCH=$(cat "$MARKER" 2>/dev/null | awk '{print $3}')
+	else
+		LAST="CLEAN"
+		PREV="-"
+		PREV_EPOCH=""
+	fi
+
+	# --- 间隔 ---
+	# 注意：开机时 NTP 可能还没同步，时钟比上次记录还早（clock-jump）。
+	# 这种情况 gap 不可信，标成 clock-jump，靠 uptime 判断。
+	if [ -n "$PREV_EPOCH" ] && [ "$PREV_EPOCH" -gt 0 ] 2>/dev/null; then
+		DIFF=$((NOW_EPOCH - PREV_EPOCH))
+		if [ "$DIFF" -lt 0 ] || [ "$DIFF" -gt 2592000 ]; then
+			# 负值或超过 30 天 = 时钟不准，用 /proc/uptime 看不出来，标 clock-jump
+			GAP="clock-jump"
+		elif [ "$DIFF" -lt 3600 ]; then
+			GAP="$((DIFF / 60))m"
+		elif [ "$DIFF" -lt 86400 ]; then
+			GAP="$((DIFF / 3600))h$(( (DIFF % 3600) / 60 ))m"
+		else
+			GAP="$((DIFF / 86400))d$(( (DIFF % 86400) / 3600 ))h"
+		fi
+	else
+		GAP="-"
+	fi
+
+	# --- pstore 崩溃栈数量 ---
+	PCOUNT=$(ls /sys/fs/pstore/dmesg-ramoops-* 2>/dev/null | wc -l)
+
+	# --- 内核版本 ---
+	KV=$(uname -r)
+
+	# --- 写日志 ---
+	{
+		printf "%s  BOOT  last=%s  gap=%s  pstore=%s  kernel=%s\n" \
+			"$NOW" "$LAST" "$GAP" "$PCOUNT" "$KV"
+
+		# 异常时附加上次开机的完整记录时间，方便对照
+		if [ "$LAST" = "ABNORMAL" ] && [ "$PREV" != "-" ]; then
+			printf "    prev_boot: %s\n" "$PREV"
+		fi
+
+		# 有崩溃栈时把摘要抄进来（只抄前 30 行，避免日志爆炸）
+		if [ "$PCOUNT" -gt 0 ]; then
+			for f in /sys/fs/pstore/dmesg-ramoops-*; do
+				printf "    --- %s ---\n" "$(basename "$f")"
+				head -30 "$f" 2>/dev/null | sed 's/^/    /'
+			done
+		fi
+	} >> "$LOGFILE"
+
+	# --- 更新标记：正常关机时 stop() 会删掉它 ---
+	printf "%s %s\n" "$NOW" "$NOW_EPOCH" > "$MARKER"
+
+	# --- 日志轮转 ---
+	if [ -f "$LOGFILE" ]; then
+		SIZE=$(wc -c < "$LOGFILE")
+		if [ "$SIZE" -gt "$MAXLOG" ]; then
+			tail -200 "$LOGFILE" > /tmp/bl.tmp && mv /tmp/bl.tmp "$LOGFILE"
+		fi
+	fi
+}
+
+stop() {
+	# 正常关机/重启走这里：先记一行 SHUTDOWN，再删标记
+	# 有 SHUTDOWN 但下次开机仍是 ABNORMAL = 关机过程卡死
+	printf "%s  SHUTDOWN\n" "$(date '+%Y-%m-%d %H:%M:%S')" >> "$LOGFILE"
+	rm -f "$MARKER"
+}
+
+boot() {
+	# 必须显式调用 start —— 见 CLAUDE.md「init.d 的 boot()」坑
+	start
+}

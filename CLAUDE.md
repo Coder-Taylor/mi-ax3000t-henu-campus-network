@@ -55,6 +55,7 @@ Portal 认证，给宿舍发 WiFi。
 │   ├── probe_handshake.sh          握手探针（DNS/TCP/TLS 三段计时，cron 每分钟）
 │   ├── kick_weak.sh                弱终端剔除（cron 每 2 分钟）
 │   ├── repro_download.sh           主动压测，复现资源下载场景（手动）
+│   ├── boot_log.init               开机记录器（/etc/init.d/boot_log，判断重启原因）
 │   ├── monitor.py                  电脑端实时监控/压测/对比
 │   └── gen_stress_image.py         压测图表
 │
@@ -88,6 +89,7 @@ Portal 认证，给宿舍发 WiFi。
 | 卡顿探针日志 | `/overlay/probe.log` |
 | 握手探针日志 | `/overlay/handshake.log` |
 | 弱终端剔除日志 | `/overlay/kick.log` |
+| 开机记录 | `/overlay/boots.log`（`boot_log` init 服务写） |
 | 崩溃现场 | `/sys/fs/pstore/`（只 4 块，满了显示 ENOSPC） |
 | crontab | `/etc/crontabs/root` |
 
@@ -112,6 +114,17 @@ Portal 认证，给宿舍发 WiFi。
 
 `/etc/rc.common` 默认 `boot() { start "$@"; }`。自定义 `boot()` 不调 `start` 就不会注册实例
 （表现为服务显示 enabled 但开机不跑）。
+
+### init.d 的 `STOP` 变量
+
+`rc.common` 只在 `$STOP` 非空时才创建 `K` 链接（`/etc/rc.d/Kxx服务名`）。
+没有 K 链接 → **关机时不会调用 `stop()`**。
+
+只写 `START=99` 的服务，`enable` 后只有 `S99xxx`，关机什么都不会做。
+用到 `stop()` 做清理的脚本必须显式写 `STOP=1`。
+
+验证：`ls /etc/rc.d/ | grep 服务名`，应同时有 `Sxx` 和 `Kxx`。
+2026-11-30 boot_log 首次部署踩过：没写 STOP，正常重启被误判成异常关机。
 
 ### 不要用 `procd respawn 0`
 
