@@ -215,8 +215,10 @@ MT7981 双核 A53 做非对称加密：单发 0.33s，8 并发线性增长到 1.
 **唯一有效办法是让流量走加密隧道**，见 `一键配置脚本/peach_tunnel.init`
 （`/etc/init.d/peach_route`）。
 
-三个必须同时成立的条件，少一个就打不开：
+四个必须同时成立的条件，少一个就打不开：
 
+0. 路由器：`flow_offloading_hw=0`（**硬件卸载会绕过 nftables nat 链**，
+   症状是路由器自己能通、局域网设备超时。2026-12-06 实测 hw=1 → code=000）
 1. 路由器：wg peer `allowed-ips` 加上目标 IP `/32`
 2. 路由器：`ip route replace <IP>/32 dev wg0`
 3. 路由器：出 wg0 去往目标 IP 做 **SNAT**（服务器 peer 的 allowed-ips

@@ -77,6 +77,18 @@ resolve_ips() {
 setup() {
 	wait_wg0 || { log "wg0 未就绪，跳过"; return 1; }
 
+	# 必须关硬件流量卸载。
+	# 硬件卸载会把转发流量收进 PPE 硬件快路径，绕过 nftables 的 nat 链，
+	# 导致 SNAT 不生效、回程包被丢弃。表现：路由器自己能通，局域网设备超时。
+	# 软件卸载（flow_offloading=1）可以保留，不影响。
+	# 2026-12-06 实测：hw=1 时局域网 code=000；hw=0 时 code=200。
+	if [ "$(uci get firewall.@defaults[0].flow_offloading_hw 2>/dev/null)" != "0" ]; then
+		uci set firewall.@defaults[0].flow_offloading_hw='0'
+		uci commit firewall
+		fw4 reload 2>/dev/null || /etc/init.d/firewall reload 2>/dev/null
+		log "已关闭硬件流量卸载（否则隧道回程失败）"
+	fi
+
 	peer=$(wg show wg0 peers 2>/dev/null | head -1)
 	[ -z "$peer" ] && { log "找不到 peer"; return 1; }
 
