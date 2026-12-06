@@ -49,6 +49,7 @@ Portal 认证，给宿舍发 WiFi。
 │   ├── crontab.root                crontab 模板
 │   ├── dns_fix.sh                  DNS 五层修复 v2.3
 │   ├── peach_tunnel.init           隧道绕行服务（/etc/init.d/peach_route）
+│   ├── server_peach_nat.sh         服务器端配套（NAT + ufw 转发，幂等）
 │   └── !START.bat / !PUSH_ALL.bat  Windows 双击入口
 │
 ├── 监控工具/
@@ -221,7 +222,12 @@ MT7981 双核 A53 做非对称加密：单发 0.33s，8 并发线性增长到 1.
 3. 路由器：出 wg0 去往目标 IP 做 **SNAT**（服务器 peer 的 allowed-ips
    只认 `10.66.66.2/32` 和 `192.168.1.0/24`，不伪装回程会被丢）
 
-服务器端配套：`10.66.66.0/24` 的 MASQUERADE + `ufw route allow in on wg0 out on eth0`。
+服务器端配套：跑 `一键配置脚本/server_peach_nat.sh`（幂等，含 `--rollback`），
+它做三件事：`ip_forward=1`、`10.66.66.0/24` 的 MASQUERADE、
+`ufw route allow in on wg0 out on eth0`。
+
+> 装了 Docker 的机器上 `ufw reload` 不清空 nat 链，重复执行会堆重复规则。
+> 脚本里有去重；**回滚必须先 reload 再按实际计数循环删除**，否则残留 1 条。
 
 **不要试图在服务器上做 nginx 反代**：客户端校验证书必须是目标域名的，
 服务器没有私钥，签不出来。隧道方案 TLS 端到端，证书合法。
