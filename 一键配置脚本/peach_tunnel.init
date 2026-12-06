@@ -1,8 +1,8 @@
 #!/bin/sh /etc/rc.common
 # ==========================================================
-#  🍑 走隧道 v1.0
+#  隧道绕行 v2.0
 #
-#  目的：绕过校园网对 fast.xpeach.codes 的按域名拦截。
+#  目的：绕过校园网对特定域名的拦截。
 #
 #  原理：
 #    校园网出口在 TLS Client Hello 里读明文 SNI，看到被拦的域名就 RST。
@@ -13,7 +13,7 @@
 #    不需要在服务器上做 TLS 终结（那样会因为拿不到域名私钥而失败）。
 #
 #  链路：
-#    设备 -> 路由器 -> wg0 加密 -> 服务器 47.94.146.53 -> NAT 出公网 -> 🍑
+#    设备 -> 路由器 -> wg0 加密 -> 服务器 -> NAT 出公网 -> 目标站
 #
 #  三项配置：
 #    1. wg peer 的 allowed-ips 加上目标 IP（否则回程包被丢）
@@ -27,10 +27,23 @@
 START=95
 STOP=15
 
-DOMAIN=fast.xpeach.codes
-# 域名解析失败时用这组（2026-12-06 实测）
-FALLBACK_IPS="43.174.246.55 43.174.247.55"
+# ---- 要绕行的域名 ----
+# 格式：域名:兜底IP1,兜底IP2   （多个域名用空格分隔）
+#
+# 兜底 IP 在域名解析失败时使用（开机时网络可能还没就绪）。
+# 加新域名：照着下面这行再写一个，空格分隔即可。
+#
+# 例：
+#   DOMAIN_SPECS="fast.xpeach.codes:43.174.246.55,43.174.247.55
+#                另一个域名.com:1.2.3.4,5.6.7.8"
+#
+DOMAIN_SPECS="fast.xpeach.codes:43.174.246.55,43.174.247.55"
+
+# 隧道原有网段，不能丢
 BASE_ALLOW="10.66.66.0/24"
+
+# 记录上一轮用过的 IP，用于清理已失效的路由
+STATE=/tmp/peach_ips.state
 
 log() {
 	logger -t peach_route "$*"
@@ -47,9 +60,17 @@ wait_wg0() {
 	return 1
 }
 
+# 解析单个域名，失败则用兜底
 resolve_ips() {
-	ips=$(nslookup "$DOMAIN" 2>/dev/null | sed -n 's/^Address: \([0-9.]*\)/\1/p')
-	[ -z "$ips" ] && ips="$FALLBACK_IPS"
+	spec="$1"
+	domain="${spec%%:*}"
+	fallback="${spec#*:}"
+
+	ips=$(nslookup "$domain" 2>/dev/null | sed -n 's/^Address: \([0-9.]*\)/\1/p')
+	if [ -z "$ips" ]; then
+		ips=$(echo "$fallback" | tr ',' ' ')
+		log "$domain 解析失败，用兜底: $ips"
+	fi
 	echo "$ips"
 }
 
@@ -59,9 +80,29 @@ setup() {
 	peer=$(wg show wg0 peers 2>/dev/null | head -1)
 	[ -z "$peer" ] && { log "找不到 peer"; return 1; }
 
-	ips=$(resolve_ips)
+	# 收集所有域名对应的 IP，去重
+	all=""
+	for spec in $DOMAIN_SPECS; do
+		[ -z "$spec" ] && continue
+		all="$all $(resolve_ips "$spec")"
+	done
+	all=$(echo "$all" | tr ' ' '\n' | grep -v '^$' | sort -u | tr '\n' ' ')
+	[ -z "$all" ] && { log "没有任何可用 IP，跳过"; return 1; }
+
+	# 清理上一轮有、这一轮没有的旧路由（域名换 IP 时）
+	if [ -f "$STATE" ]; then
+		for old in $(cat "$STATE"); do
+			case " $all " in
+				*" $old "*) ;;
+				*) ip route del "$old/32" dev wg0 2>/dev/null ;;
+			esac
+		done
+	fi
+	echo "$all" > "$STATE"
+
+	# 建路由 + 拼 allowed-ips
 	allow="$BASE_ALLOW"
-	for ip in $ips; do
+	for ip in $all; do
 		ip route replace "$ip/32" dev wg0 2>/dev/null
 		allow="$allow,$ip/32"
 	done
@@ -73,18 +114,25 @@ setup() {
 	nft delete table inet peach 2>/dev/null
 	nft add table inet peach 2>/dev/null
 	nft "add chain inet peach post { type nat hook postrouting priority 110; }" 2>/dev/null
-	for ip in $ips; do
+	for ip in $all; do
 		nft add rule inet peach post oifname "wg0" ip daddr "$ip" masquerade 2>/dev/null
 	done
 
-	log "已配置: $ips"
+	log "已配置: $all"
 }
 
 teardown() {
-	for ip in $(resolve_ips) $FALLBACK_IPS; do
+	ips=""
+	[ -f "$STATE" ] && ips="$(cat "$STATE")"
+	for spec in $DOMAIN_SPECS; do
+		[ -z "$spec" ] && continue
+		ips="$ips $(resolve_ips "$spec" 2>/dev/null)"
+	done
+	for ip in $(echo "$ips" | tr ' ' '\n' | grep -v '^$' | sort -u); do
 		ip route del "$ip/32" dev wg0 2>/dev/null
 	done
 	nft delete table inet peach 2>/dev/null
+	rm -f "$STATE"
 	log "已清理"
 }
 
