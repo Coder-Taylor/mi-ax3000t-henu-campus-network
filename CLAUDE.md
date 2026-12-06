@@ -48,6 +48,7 @@ Portal 认证，给宿舍发 WiFi。
 │   ├── campus_auth.init            开机认证服务
 │   ├── crontab.root                crontab 模板
 │   ├── dns_fix.sh                  DNS 五层修复 v2.3
+│   ├── peach_tunnel.init           隧道绕行服务（/etc/init.d/peach_route）
 │   └── !START.bat / !PUSH_ALL.bat  Windows 双击入口
 │
 ├── 监控工具/
@@ -92,6 +93,7 @@ Portal 认证，给宿舍发 WiFi。
 | 开机记录 | `/overlay/boots.log`（`boot_log` init 服务写） |
 | 崩溃现场 | `/sys/fs/pstore/`（只 4 块，满了显示 ENOSPC） |
 | crontab | `/etc/crontabs/root` |
+| 隧道绕行服务 | `/etc/init.d/peach_route`（S95+K15，日志 `logread \| grep peach_route`） |
 
 ---
 
@@ -203,6 +205,26 @@ MT7981 双核 A53 做非对称加密：单发 0.33s，8 并发线性增长到 1.
 
 **排查时不要被这个误导**。测网络要从客户端测；从路由器 curl 测到的 TLS 耗时
 只反映它自己的 CPU 性能。
+
+### 校园网按域名（SNI）拦站，路由器配置绕不过
+
+2026-12-06 确认：`fast.xpeach.codes` 被校园网出口按域名拦截。
+同 IP 换 SNI 能通、换 DNS/换 IP/换 TLS 版本/换端口/拆包全部无效。
+
+**唯一有效办法是让流量走加密隧道**，见 `一键配置脚本/peach_tunnel.init`
+（`/etc/init.d/peach_route`）。
+
+三个必须同时成立的条件，少一个就打不开：
+
+1. 路由器：wg peer `allowed-ips` 加上目标 IP `/32`
+2. 路由器：`ip route replace <IP>/32 dev wg0`
+3. 路由器：出 wg0 去往目标 IP 做 **SNAT**（服务器 peer 的 allowed-ips
+   只认 `10.66.66.2/32` 和 `192.168.1.0/24`，不伪装回程会被丢）
+
+服务器端配套：`10.66.66.0/24` 的 MASQUERADE + `ufw route allow in on wg0 out on eth0`。
+
+**不要试图在服务器上做 nginx 反代**：客户端校验证书必须是目标域名的，
+服务器没有私钥，签不出来。隧道方案 TLS 端到端，证书合法。
 
 ### 上游 DNS 不能用校园下发的那两个
 `111.6.174.198` 和 `114.114.114.114` 实测各约 20% 查询超时重传，单次卡 2.5s。

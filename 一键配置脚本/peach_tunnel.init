@@ -1,0 +1,95 @@
+#!/bin/sh /etc/rc.common
+# ==========================================================
+#  🍑 走隧道 v1.0
+#
+#  目的：绕过校园网对 fast.xpeach.codes 的按域名拦截。
+#
+#  原理：
+#    校园网出口在 TLS Client Hello 里读明文 SNI，看到被拦的域名就 RST。
+#    把这个域名的流量导入 WireGuard 隧道后，校网关只看到加密 UDP 包，
+#    看不到里面是什么域名，于是放行。
+#
+#    TLS 全程端到端，客户端和真正的服务器握手，证书合法，
+#    不需要在服务器上做 TLS 终结（那样会因为拿不到域名私钥而失败）。
+#
+#  链路：
+#    设备 -> 路由器 -> wg0 加密 -> 服务器 47.94.146.53 -> NAT 出公网 -> 🍑
+#
+#  三项配置：
+#    1. wg peer 的 allowed-ips 加上目标 IP（否则回程包被丢）
+#    2. 目标 IP 的路由指向 wg0
+#    3. 出 wg0 的目标流量做 SNAT（否则回程被 allowed-ips 挡掉）
+#
+#  ⚠️ 改本文件后必须真实重启验证（CLAUDE.md 硬规则 4）。
+#  ⚠️ 服务器端需要配套：10.66.66.0/24 的 MASQUERADE + ufw route allow。
+# ==========================================================
+
+START=95
+STOP=15
+
+DOMAIN=fast.xpeach.codes
+# 域名解析失败时用这组（2026-12-06 实测）
+FALLBACK_IPS="43.174.246.55 43.174.247.55"
+BASE_ALLOW="10.66.66.0/24"
+
+log() {
+	logger -t peach_route "$*"
+}
+
+# 等服务起 wg0，最多 40 秒
+wait_wg0() {
+	i=0
+	while [ $i -lt 40 ]; do
+		wg show wg0 peers >/dev/null 2>&1 && return 0
+		sleep 1
+		i=$((i + 1))
+	done
+	return 1
+}
+
+resolve_ips() {
+	ips=$(nslookup "$DOMAIN" 2>/dev/null | sed -n 's/^Address: \([0-9.]*\)/\1/p')
+	[ -z "$ips" ] && ips="$FALLBACK_IPS"
+	echo "$ips"
+}
+
+setup() {
+	wait_wg0 || { log "wg0 未就绪，跳过"; return 1; }
+
+	peer=$(wg show wg0 peers 2>/dev/null | head -1)
+	[ -z "$peer" ] && { log "找不到 peer"; return 1; }
+
+	ips=$(resolve_ips)
+	allow="$BASE_ALLOW"
+	for ip in $ips; do
+		ip route replace "$ip/32" dev wg0 2>/dev/null
+		allow="$allow,$ip/32"
+	done
+
+	wg set wg0 peer "$peer" allowed-ips "$allow" 2>/dev/null
+
+	# SNAT：出 wg0 去往目标 IP 的流量改成隧道地址
+	# 不加的话，回程包的目的地址是局域网 IP，不在 allowed-ips 里会被丢
+	nft delete table inet peach 2>/dev/null
+	nft add table inet peach 2>/dev/null
+	nft "add chain inet peach post { type nat hook postrouting priority 110; }" 2>/dev/null
+	for ip in $ips; do
+		nft add rule inet peach post oifname "wg0" ip daddr "$ip" masquerade 2>/dev/null
+	done
+
+	log "已配置: $ips"
+}
+
+teardown() {
+	for ip in $(resolve_ips) $FALLBACK_IPS; do
+		ip route del "$ip/32" dev wg0 2>/dev/null
+	done
+	nft delete table inet peach 2>/dev/null
+	log "已清理"
+}
+
+start() { setup; }
+boot()  { setup; }
+reload() { setup; }
+restart() { teardown; setup; }
+stop()  { teardown; }
