@@ -217,8 +217,9 @@ MT7981 双核 A53 做非对称加密：单发 0.33s，8 并发线性增长到 1.
 
 四个必须同时成立的条件，少一个就打不开：
 
-0. 路由器：`flow_offloading_hw=0`（**硬件卸载会绕过 nftables nat 链**，
-   症状是路由器自己能通、局域网设备超时。2026-12-06 实测 hw=1 → code=000）
+0. 路由器：**MSS 钳制** `tcp option maxseg size set 1360`（去程 oifname wg0、
+   回程 iifname wg0）。wg0 MTU 1420 vs 客户端 1500，不钳制时症状是
+   路由器自己能通、局域网设备握手后卡死超时。2026-12-06 实测：不加 0/5，加上 8/8
 1. 路由器：wg peer `allowed-ips` 加上目标 IP `/32`
 2. 路由器：`ip route replace <IP>/32 dev wg0`
 3. 路由器：出 wg0 去往目标 IP 做 **SNAT**（服务器 peer 的 allowed-ips

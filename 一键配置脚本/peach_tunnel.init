@@ -42,6 +42,9 @@ DOMAIN_SPECS="fast.xpeach.codes:43.174.246.55,43.174.247.55"
 # 隧道原有网段，不能丢
 BASE_ALLOW="10.66.66.0/24"
 
+# MSS 钳制值。wg0 MTU 1420，MSS = 1420 - 40 = 1380，留余量用 1360。
+TUNNEL_MSS=1360
+
 # 记录上一轮用过的 IP，用于清理已失效的路由
 STATE=/tmp/peach_ips.state
 
@@ -76,18 +79,6 @@ resolve_ips() {
 
 setup() {
 	wait_wg0 || { log "wg0 未就绪，跳过"; return 1; }
-
-	# 必须关硬件流量卸载。
-	# 硬件卸载会把转发流量收进 PPE 硬件快路径，绕过 nftables 的 nat 链，
-	# 导致 SNAT 不生效、回程包被丢弃。表现：路由器自己能通，局域网设备超时。
-	# 软件卸载（flow_offloading=1）可以保留，不影响。
-	# 2026-12-06 实测：hw=1 时局域网 code=000；hw=0 时 code=200。
-	if [ "$(uci get firewall.@defaults[0].flow_offloading_hw 2>/dev/null)" != "0" ]; then
-		uci set firewall.@defaults[0].flow_offloading_hw='0'
-		uci commit firewall
-		fw4 reload 2>/dev/null || /etc/init.d/firewall reload 2>/dev/null
-		log "已关闭硬件流量卸载（否则隧道回程失败）"
-	fi
 
 	peer=$(wg show wg0 peers 2>/dev/null | head -1)
 	[ -z "$peer" ] && { log "找不到 peer"; return 1; }
@@ -130,7 +121,17 @@ setup() {
 		nft add rule inet peach post oifname "wg0" ip daddr "$ip" masquerade 2>/dev/null
 	done
 
-	log "已配置: $all"
+	# MSS 钳制：**最关键的一步**
+	# wg0 的 MTU 是 1420，而局域网设备的 MTU 是 1500。
+	# 不钳制的话客户端按自己的 MTU 发大包，进隧道时超过 1420 被丢，
+	# 表现是握手能过、传数据卡住、curl 15 秒超时（间歇性，因为小包能过）。
+	# 把 SYN 里的 MSS 改小，双方就都会发小于隧道 MTU 的段。
+	# 2026-12-06 实测：不加这条 LAN 设备 0/5 成功；加上 8/8 成功。
+	nft "add chain inet peach mss { type filter hook forward priority mangle; }" 2>/dev/null
+	nft add rule inet peach mss oifname "wg0" tcp flags syn tcp option maxseg size set "$TUNNEL_MSS" 2>/dev/null
+	nft add rule inet peach mss iifname "wg0" tcp flags syn tcp option maxseg size set "$TUNNEL_MSS" 2>/dev/null
+
+	log "已配置: $all (MSS $TUNNEL_MSS)"
 }
 
 teardown() {
